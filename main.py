@@ -1,8 +1,12 @@
+import argparse
 import csv
 import os
 import subprocess
+import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import NamedTuple, Tuple
+from urllib.parse import urlsplit
 
 from PIL import Image
 
@@ -13,23 +17,53 @@ class CommitData(NamedTuple):
     folders: Tuple[str, ...]
 
 
+def _is_repository_url(value):
+    if "://" not in value:
+        return False
+    url = urlsplit(value)
+    if url.scheme == "file" and url.path:
+        return True
+    if url.scheme in ("http", "https", "ssh", "git") and url.hostname:
+        return True
+    raise ValueError(f"Некорректный URL репозитория: {value}")
+
+
 def parse(config_file="config.csv"):
+    """Читает CSV; относительные пути разрешаются от каталога конфигурации."""
+    config = Path(config_file).resolve()
     paths = {}
-    with open(config_file, 'r') as file:
-        reader = csv.reader(file, delimiter=';')
+    required = {"visualizer_path", "repository_path"}
+    with config.open(encoding="utf-8-sig", newline="") as source:
+        reader = csv.reader(source, delimiter=";", strict=True)
         for line in reader:
-            if len(line) >= 2:
-                key, value = line[0].strip(), line[1].strip()
-                if key == "visualizer_path":
-                    paths[key] = os.path.abspath(value)
-                else:
-                    paths[key] = value
-    return paths["visualizer_path"], paths["repository_path"]
+            if not line or all(not field.strip() for field in line):
+                continue
+            if len(line) != 2:
+                raise ValueError(f"Строка {reader.line_num}: ожидаются два поля CSV.")
+            key, value = (field.strip() for field in line)
+            if key not in required or key in paths or not value or "\0" in value:
+                raise ValueError(f"Строка {reader.line_num}: некорректный или повторный параметр {key!r}.")
+            paths[key] = value
+    if paths.keys() != required:
+        raise ValueError("Обязательные параметры: visualizer_path и repository_path.")
+    visualizer = (config.parent / paths["visualizer_path"]).resolve()
+    if not visualizer.is_file():
+        raise FileNotFoundError(f"Файл визуализатора не найден: {visualizer}")
+    repository = paths["repository_path"]
+    if not _is_repository_url(repository):
+        local_path = (config.parent / repository).resolve()
+        if not local_path.is_dir():
+            raise FileNotFoundError(f"Каталог репозитория не найден: {local_path}")
+        repository = str(local_path)
+    return str(visualizer), repository
 
 
 def git_clone(repository_url, repository_path):
-    if not os.path.exists(repository_path):
-        subprocess.run(["git", "clone", repository_url, repository_path], check=True)
+    """Клонирует историю без извлечения файлов в новый каталог."""
+    if Path(repository_path).exists() or Path(repository_path).is_symlink():
+        raise FileExistsError(f"Каталог назначения уже существует: {repository_path}")
+    subprocess.run(["git", "clone", "--no-checkout", "--", os.fspath(repository_url),
+                    os.fspath(repository_path)], check=True, capture_output=True)
 
 
 def get_commit_data(repository_path):
@@ -102,16 +136,48 @@ def build_plantuml(commit_data):
 
 
 def visualize(plantuml_text, visualizer_path, plantuml_path="dependencies.puml"):
+    """Генерирует PNG и открывает его; не использует устаревший результат."""
     source = Path(plantuml_path).resolve()
-    source.write_text(plantuml_text, encoding="utf-8")
-    subprocess.run(["java", "-jar", visualizer_path, "-charset", "UTF-8", str(source)],
-                   check=True)
-    with Image.open(source.with_suffix(".png")) as image:
+    image_path = source.with_suffix(".png")
+    # Временный каталог сохраняет предыдущий результат при ошибке Java.
+    with TemporaryDirectory(dir=source.parent) as directory:
+        temporary_source = Path(directory) / source.name
+        temporary_image = temporary_source.with_suffix(".png")
+        temporary_source.write_text(plantuml_text, encoding="utf-8")
+        subprocess.run(["java", "-jar", os.fspath(visualizer_path), "-charset", "UTF-8",
+                        "-tpng", str(temporary_source)], check=True, capture_output=True)
+        with Image.open(temporary_image) as image:
+            image.load()
+        temporary_source.replace(source)
+        temporary_image.replace(image_path)
+    with Image.open(image_path) as image:
         image.show()
 
 
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Визуализация зависимостей коммитов Git")
+    parser.add_argument("config", nargs="?", default="config.csv", help="Путь к конфигурации CSV")
+    args = parser.parse_args(argv)
+    try:
+        config = Path(args.config).resolve()
+        visualizer_path, repository = parse(config)
+        if _is_repository_url(repository):
+            with TemporaryDirectory() as directory:
+                clone = Path(directory) / "repository"
+                git_clone(repository, clone)
+                commits = get_commit_data(clone)
+        else:
+            commits = get_commit_data(repository)
+        visualize(build_plantuml(commits), visualizer_path, config.parent / "dependencies.puml")
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or b"").decode("utf-8", errors="replace").strip()
+        print(f"Ошибка выполнения {exc.cmd[0]} (код {exc.returncode}): {detail}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, csv.Error) as exc:
+        print(f"Ошибка: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 if __name__ == "__main__":
-    visualizer_path, repository_url = parse()
-    name_of_repository = repository_url.strip().split('/')[-1]
-    git_clone(repository_url, name_of_repository)
-    visualize(build_plantuml(get_commit_data(name_of_repository)), visualizer_path)
+    raise SystemExit(main())

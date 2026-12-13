@@ -7,7 +7,7 @@ from unittest.mock import patch
 import pytest
 from PIL import Image
 
-from main import CommitData, build_plantuml, get_commit_data, git_clone, parse, visualize
+from main import CommitData, build_plantuml, get_commit_data, git_clone, main, parse, visualize
 
 
 def git(repository, *args):
@@ -35,6 +35,7 @@ def commit(repository, message):
 def test_parse(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     config = tmp_path / "config.csv"
+    (tmp_path / "PlantUML.jar").touch()
     config.write_text("visualizer_path;PlantUML.jar\nrepository_path;https://example.invalid/repo\n",
                       encoding="ascii")
     assert parse(config) == (str(tmp_path / "PlantUML.jar"), "https://example.invalid/repo")
@@ -46,8 +47,9 @@ def test_git_clone(repository, tmp_path):
     target = tmp_path / "clone"
     git_clone(str(repository), str(target))
     assert git(target, "rev-parse", "HEAD") == head
-    git_clone(str(repository), str(target))
-    assert (target / "file.txt").read_text(encoding="utf-8") == "sample"
+    assert not (target / "file.txt").exists()
+    with pytest.raises(FileExistsError):
+        git_clone(str(repository), str(target))
 
 
 def test_linear_history_and_empty_commit(repository):
@@ -145,15 +147,148 @@ def test_visualize(tmp_path, monkeypatch):
     diagram = build_plantuml({"a": CommitData((), ("файл.txt",), ())})
     jar = str(tmp_path / "PlantUML.jar")
 
-    def render(command, *, check):
-        assert command == ["java", "-jar", jar, "-charset", "UTF-8", str(source)]
-        assert check
-        assert source.read_text(encoding="utf-8") == diagram
+    def render(command, *, check, capture_output):
+        temporary_source = Path(command[-1])
+        assert command[:-1] == ["java", "-jar", jar, "-charset", "UTF-8", "-tpng"]
+        assert check and capture_output
+        assert temporary_source.parent != source.parent
+        assert temporary_source.read_text(encoding="utf-8") == diagram
         with Image.new("RGB", (2, 2)) as image:
-            image.save(source.with_suffix(".png"))
+            image.save(temporary_source.with_suffix(".png"))
 
     monkeypatch.setattr("main.subprocess.run", render)
     with patch.object(Image.Image, "show") as show:
         visualize(diagram, jar, source)
         show.assert_called_once_with()
+    assert source.read_text(encoding="utf-8") == diagram
     assert source.with_suffix(".png").is_file()
+
+
+@pytest.fixture
+def local_config(repository, tmp_path):
+    folder = tmp_path / "config folder"
+    folder.mkdir()
+    (folder / "PlantUML.jar").touch()
+    config = folder / "config.csv"
+    config.write_text("visualizer_path;PlantUML.jar\nrepository_path;../repository\n",
+                      encoding="utf-8-sig")
+    return config
+
+
+def test_relative_config(local_config, repository, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    assert parse(local_config) == (str(local_config.parent / "PlantUML.jar"), str(repository))
+
+
+@pytest.mark.parametrize("content", [
+    "", "visualizer_path;PlantUML.jar\n", "visualizer_path;PlantUML.jar\nrepository_path;\n",
+    "visualizer_path;PlantUML.jar;extra\nrepository_path;../repository\n",
+    "visualizer_path;PlantUML.jar\nvisualizer_path;other.jar\nrepository_path;../repository\n",
+    "visualizer_path;PlantUML.jar\nrepository_path;../repository\nunknown;value\n",
+    "visualizer_path;PlantUML.jar\nrepository_path;unsupported://host/repo\n",
+])
+def test_invalid_config(local_config, content):
+    local_config.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError):
+        parse(local_config)
+
+
+def test_missing_visualizer(local_config):
+    (local_config.parent / "PlantUML.jar").unlink()
+    with pytest.raises(FileNotFoundError):
+        parse(local_config)
+
+
+def test_missing_repository(local_config):
+    local_config.write_text("visualizer_path;PlantUML.jar\nrepository_path;missing\n", encoding="utf-8")
+    with pytest.raises(FileNotFoundError):
+        parse(local_config)
+
+
+def test_main_local(local_config, repository):
+    head = commit(repository, "root")
+    with patch("main.visualize") as render, patch("main.git_clone") as clone:
+        assert main([str(local_config)]) == 0
+        clone.assert_not_called()
+        diagram, jar, output = render.call_args.args
+        assert f'package "{head}"' in diagram
+        assert jar == str(local_config.parent / "PlantUML.jar")
+        assert output == local_config.parent / "dependencies.puml"
+
+
+def test_main_url(local_config, repository):
+    first = commit(repository, "root")
+    local_config.write_text(f"visualizer_path;PlantUML.jar\nrepository_path;{repository.as_uri()}\n",
+                            encoding="utf-8")
+    with patch("main.visualize") as render:
+        assert main([str(local_config)]) == 0
+        assert f'package "{first}"' in render.call_args.args[0]
+        second = commit(repository, "next")
+        assert main([str(local_config)]) == 0
+        assert f'package "{second}"' in render.call_args.args[0]
+    assert not (local_config.parent / "repository").exists()
+
+
+def test_main_bad_config(tmp_path, capsys):
+    assert main([str(tmp_path / "missing.csv")]) == 1
+    assert "Ошибка:" in capsys.readouterr().err
+
+
+def test_main_git_error(local_config, tmp_path, capsys):
+    folder = tmp_path / "not a repository"
+    folder.mkdir()
+    local_config.write_text("visualizer_path;PlantUML.jar\nrepository_path;../not a repository\n",
+                            encoding="utf-8")
+    with patch("main.visualize") as render:
+        assert main([str(local_config)]) == 1
+        render.assert_not_called()
+    assert "Ошибка выполнения git" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("failure", ["java", "missing_png", "invalid_png"])
+def test_visualize_failure_keeps_previous(tmp_path, monkeypatch, failure):
+    source = tmp_path / "graph.puml"
+    source.write_text("old", encoding="utf-8")
+    image_path = source.with_suffix(".png")
+    image_path.write_bytes(b"old image")
+
+    def render(command, **kwargs):
+        if failure == "java":
+            raise subprocess.CalledProcessError(1, command, stderr=b"render failed")
+        if failure == "invalid_png":
+            Path(command[-1]).with_suffix(".png").write_bytes(b"invalid PNG")
+
+    monkeypatch.setattr("main.subprocess.run", render)
+    with patch.object(Image.Image, "show") as show:
+        with pytest.raises((OSError, subprocess.CalledProcessError)):
+            visualize("new", "PlantUML.jar", source)
+        show.assert_not_called()
+    assert source.read_text(encoding="utf-8") == "old"
+    assert image_path.read_bytes() == b"old image"
+    assert set(tmp_path.iterdir()) == {source, image_path}
+
+
+def test_main_default_config(local_config, monkeypatch):
+    monkeypatch.chdir(local_config.parent)
+    with patch("main.visualize") as render:
+        assert main([]) == 0
+        render.assert_called_once()
+
+
+def test_main_java_error(local_config, capsys):
+    error = subprocess.CalledProcessError(1, ["java", "-jar"], stderr=b"render failed")
+    with patch("main.visualize", side_effect=error):
+        assert main([str(local_config)]) == 1
+    assert "Ошибка выполнения java (код 1): render failed" in capsys.readouterr().err
+
+
+def test_main_missing_java(local_config, capsys):
+    with patch("main.visualize", side_effect=FileNotFoundError("java")):
+        assert main([str(local_config)]) == 1
+    assert "java" in capsys.readouterr().err
+
+
+def test_invalid_csv(local_config, capsys):
+    local_config.write_text('visualizer_path;"unclosed', encoding="utf-8")
+    assert main([str(local_config)]) == 1
+    assert "Ошибка:" in capsys.readouterr().err
