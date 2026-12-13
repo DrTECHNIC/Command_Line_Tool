@@ -292,3 +292,28 @@ def test_invalid_csv(local_config, capsys):
     local_config.write_text('visualizer_path;"unclosed', encoding="utf-8")
     assert main([str(local_config)]) == 1
     assert "Ошибка:" in capsys.readouterr().err
+
+
+def test_config_with_blank_lines(local_config, repository):
+    local_config.write_text("\n  \n;\nvisualizer_path;PlantUML.jar\n\n"
+                            "repository_path;../repository\n", encoding="utf-8")
+    assert parse(local_config) == (str(local_config.parent / "PlantUML.jar"), str(repository))
+
+
+def test_non_utf8_path_label():
+    path = b"file-\xff.txt".decode("utf-8", errors="surrogateescape")
+    diagram = build_plantuml({"a": CommitData((), (path,), ())})
+    assert 'file "file-<U+005C>xFF.txt"' in diagram
+    assert diagram.encode("utf-8")
+
+
+def test_main_entry_point(tmp_path, monkeypatch, capsys):
+    import runpy
+    import sys
+
+    entry_point = Path(__file__).with_name("main.py")
+    monkeypatch.setattr(sys, "argv", [str(entry_point), str(tmp_path / "missing.csv")])
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(entry_point), run_name="__main__")
+    assert exc.value.code == 1
+    assert "Ошибка:" in capsys.readouterr().err
