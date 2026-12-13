@@ -1,4 +1,10 @@
-# **Задание №2**
+# Command Line Tool
+
+[![Tests](https://github.com/DrTECHNIC/Command_Line_Tool/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/DrTECHNIC/Command_Line_Tool/actions/workflows/tests.yml)
+
+Учебный инструмент командной строки для визуализации зависимостей коммитов Git-репозитория средствами PlantUML.
+
+## Задание №2
 Разработать инструмент командной строки для визуализации графа зависимостей, включая транзитивные зависимости. Сторонние средства для получения зависимостей использовать нельзя.
 
 Зависимости определяются для **git-репозитория**. Для описания графа зависимостей используется представление **PlantUML**. Визуализатор должен выводить результат на экран в виде графического изображения графа.
@@ -10,35 +16,110 @@
 - Путь к анализируемому репозиторию.
 
 Все функции визуализатора зависимостей должны быть покрыты тестами.
-# Установка
-Перед началом работы с программой требуется скачать репозиторий и необходимые библиотеки.
 
-Клонирование репозитория:
-```Bash
-git clone https://github.com/DrTECHNIC/Command_Line_Tool
-```
-Скачивание библиотек [pillow](https://github.com/python-pillow/Pillow) и [pytest](https://github.com/pytest-dev/pytest) путём запуска файла [script.sh](https://github.com/DrTECHNIC/Command_Line_Tool/blob/main/script.sh):
-```Bash
-script.sh
-```
-# Запуск
-Перед запуском необходимо прописать путь к анализируемому репозиторию в файле [config.csv](https://github.com/DrTECHNIC/Command_Line_Tool/blob/main/config.csv).
+## Установка
 
-Запуск [main.py](https://github.com/DrTECHNIC/Command_Line_Tool/blob/main/main.py):
-```Bash
-py main.py
+Рекомендуется Python 3.11–3.14. Для работы также нужны Git, Java (JDK 17 рекомендуется), Graphviz и программа просмотра PNG. Git и Java должны быть доступны из командной строки; Graphviz используется PlantUML для построения графа. Файл `PlantUML.jar` уже находится в репозитории.
+
+Проверка системных зависимостей:
+
+```sh
+git --version
+java -version
+dot -V
 ```
-Запуск [test.py](https://github.com/DrTECHNIC/Command_Line_Tool/blob/main/test.py):
-```Bash
-pytest -v test.py
+
+В Debian и Ubuntu Graphviz можно установить системным пакетом `graphviz`. В Windows необходимо установить Graphviz и обеспечить доступность `dot` через PATH, если PlantUML не находит его самостоятельно.
+
+Клонирование и установка Python-зависимости:
+
+```sh
+git clone https://github.com/DrTECHNIC/Command_Line_Tool.git
+cd Command_Line_Tool
+python -m pip install -r requirements.txt
 ```
-# Тесты
-## Зависимости [первого репозитория](https://github.com/kriru/firstJava), взятого для теста:
-![](https://github.com/DrTECHNIC/Command_Line_Tool/blob/main/test_1.png)
-## Зависимости [второго репозитория](https://github.com/iam-veeramalla/write_your_first_terraform_project), взятого для теста:
-![](https://github.com/DrTECHNIC/Command_Line_Tool/blob/main/test_2.png)
-## Зависимости [третьего репозитория](https://github.com/AceLewis/my_first_calculator.py), взятого для теста:
-![](https://github.com/DrTECHNIC/Command_Line_Tool/blob/main/test_3.png)
-## Общие тесты
-![](https://github.com/DrTECHNIC/Command_Line_Tool/blob/main/pytest.png)
-![](https://github.com/DrTECHNIC/Command_Line_Tool/blob/main/pytest_result.png)
+
+В Linux используйте `python3`, если команда `python` недоступна. Для установки зависимостей, включая средства тестирования, также можно выполнить `sh script.sh`.
+
+## Конфигурация и запуск
+
+Файл `config.csv` содержит два обязательных параметра, разделённых точкой с запятой:
+
+```csv
+visualizer_path;PlantUML.jar
+repository_path;https://github.com/kriru/firstJava
+```
+
+В `repository_path` можно указать путь к локальному Git-репозиторию вместо URL, например:
+
+```csv
+visualizer_path;PlantUML.jar
+repository_path;../2048
+```
+
+Относительные пути вычисляются от каталога CSV-файла. Допускаются абсолютные пути, в том числе с пробелами. Для значений, содержащих точку с запятой, используйте кавычки CSV.
+
+Запуск из корневого каталога проекта:
+
+```sh
+python main.py
+```
+
+Можно указать другой файл конфигурации:
+
+```sh
+python main.py path/to/config.csv
+```
+
+При успешном выполнении рядом с конфигурационным файлом создаются `dependencies.puml` и `dependencies.png`; изображение открывается стандартным просмотрщиком. Для вывода на экран нужна графическая сессия. При ошибке генерации изображения предыдущий результат не используется вместо нового.
+
+## Построение графа
+
+История считывается штатными командами Git, без сторонних анализаторов зависимостей. Для удалённого репозитория создаётся временная копия без извлечения рабочего дерева; после анализа она удаляется. Локальный репозиторий читается непосредственно.
+
+- Узел соответствует коммиту и содержит файлы и папки его дерева.
+- Стрелка направлена от коммита к каждому непосредственному родителю. Для merge-коммита отображаются все родители.
+- Транзитивные зависимости представлены путями по графу.
+
+Анализируются коммиты, достижимые из доступных ссылок Git и HEAD. Для неполного (shallow) клона недоступная история не восстанавливается. Большие репозитории могут давать графы, неудобные для просмотра.
+
+## Тестирование
+
+Установите зависимости для тестов:
+
+```sh
+python -m pip install -r requirements-dev.txt
+```
+
+Основные тесты работают на временных локальных Git-репозиториях, без доступа к сети. Интеграционные тесты используют поставляемый `PlantUML.jar`, Java и Graphviz; запуск внешнего просмотрщика в них подменяется.
+
+```sh
+python -m coverage erase
+python -m coverage run -m pytest -v
+python -m coverage report -m
+```
+
+Порог покрытия строк и ветвей установлен в 100%. Pytest автоматически обнаруживает `test.py` и `test_plantuml.py`. Если Java или Graphviz не установлены, основные тесты можно запустить отдельно:
+
+```sh
+python -m pytest -v test.py
+```
+
+GitHub Actions запускает полный набор тестов с PlantUML на Ubuntu с Python 3.11 и 3.14, а на Windows с Python 3.14 — основные тесты. На всех конфигурациях проверяется покрытие. Результаты доступны на вкладке [Actions](https://github.com/DrTECHNIC/Command_Line_Tool/actions).
+
+## Демонстрационные материалы исходной учебной работы
+
+Ниже сохранены изображения первоначальной реализации; они не отражают изменённый алгоритм построения графа.
+
+### [Первый репозиторий](https://github.com/kriru/firstJava)
+![Граф исходной реализации](test_1.png)
+
+### [Второй репозиторий](https://github.com/iam-veeramalla/write_your_first_terraform_project)
+![Граф исходной реализации](test_2.png)
+
+### [Третий репозиторий](https://github.com/AceLewis/my_first_calculator.py)
+![Граф исходной реализации](test_3.png)
+
+### Первоначальное тестирование
+![Запуск тестов](pytest.png)
+![Результаты тестирования](pytest_result.png)

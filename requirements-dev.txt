@@ -1,0 +1,3 @@
+-r requirements.txt
+pytest>=9,<10
+coverage>=7.13,<8
