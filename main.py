@@ -1,7 +1,19 @@
-import csv, os, subprocess
+import csv
+import os
+import subprocess
+from pathlib import Path
+from typing import NamedTuple, Tuple
+
 from PIL import Image
 
-def parse(config_file ="config.csv"):
+
+class CommitData(NamedTuple):
+    parents: Tuple[str, ...]
+    files: Tuple[str, ...]
+    folders: Tuple[str, ...]
+
+
+def parse(config_file="config.csv"):
     paths = {}
     with open(config_file, 'r') as file:
         reader = csv.reader(file, delimiter=';')
@@ -14,56 +26,89 @@ def parse(config_file ="config.csv"):
                     paths[key] = value
     return paths["visualizer_path"], paths["repository_path"]
 
+
 def git_clone(repository_url, repository_path):
     if not os.path.exists(repository_path):
         subprocess.run(["git", "clone", repository_url, repository_path], check=True)
 
+
 def get_commit_data(repository_path):
-    os.chdir(repository_path)
-    commit_data = {}
-    result = subprocess.run(["git", "log", "--name-only", "--pretty=format:%H"], capture_output=True, text=True)
-    lines = result.stdout.splitlines()
-    commit_hash = None
-    flag = False
-    for line in lines:
-        if line.strip():
-            if flag == False:
-                commit_hash = line.strip()
-                commit_data[commit_hash] = set()
-                flag = True
+    """Читает родительские связи и снимки деревьев всех доступных коммитов."""
+    git = ["git", "-C", os.fspath(repository_path)]
+    history = subprocess.run(
+        git + ["rev-list", "--all", "--parents", "--topo-order"],
+        check=True, capture_output=True,
+    )
+    commits = {}
+    for line in history.stdout.decode("ascii").splitlines():
+        commit, *parents = line.split()
+        tree = subprocess.run(
+            git + ["ls-tree", "-r", "-t", "--full-tree", "-z", commit],
+            check=True, capture_output=True,
+        )
+        files = []
+        folders = []
+        for entry in tree.stdout.split(b"\0"):
+            if not entry:
+                continue
+            metadata, raw_path = entry.split(b"\t", 1)
+            _, object_type, _ = metadata.split()
+            path = raw_path.decode("utf-8", errors="surrogateescape")
+            if object_type in (b"tree", b"commit"):
+                # Gitlink (подмодуль) представляет каталог без его внутреннего дерева.
+                folders.append(path)
             else:
-                addline = ""
-                for i in line.strip():
-                    if i not in "!@\"#№$;%^:&?*(){}[]',":
-                        addline += i
-                commit_data[commit_hash].add(addline)
+                files.append(path)
+        commits[commit] = CommitData(tuple(parents), tuple(sorted(files)),
+                                     tuple(sorted(folders)))
+    return commits
+
+
+def _plantuml_label(path):
+    """Экранирует символы разметки, не меняя исходный путь в модели."""
+    label = []
+    for char in path:
+        if char.isalnum() or char in " .-/":
+            label.append(char)
+        elif 0xDC80 <= ord(char) <= 0xDCFF:
+            label.append(f"<U+005C>x{ord(char) - 0xDC00:02X}")
+        elif not char.isprintable():
+            label.append(f"<U+005C>u{ord(char):04X}")
         else:
-            flag = False
-    return commit_data
+            label.append(f"<U+{ord(char):04X}>")
+    return "".join(label)
+
 
 def build_plantuml(commit_data):
-    plantuml_text = "@startuml\n"
-    for commit, files in commit_data.items():
-        node_id = commit.replace('-', '_')
-        plantuml_text += f"package \"{commit}\" as {node_id} {{\n"
-        for file in files:
-            sanitized_file = file.replace('"', '')
-            plantuml_text += f"  [{sanitized_file}] as {node_id}_{sanitized_file.replace('.', '_').replace('/', '_')}\n"
-        plantuml_text += "}\n"
-    for commit1, files1 in commit_data.items():
-        node_id1 = commit1.replace('-', '_')
-        for commit2, files2 in commit_data.items():
-            node_id2 = commit2.replace('-', '_')
-            if commit1 != commit2 and files1 & files2:
-                plantuml_text += f"{node_id1} --> {node_id2}\n"
-    plantuml_text += "@enduml"
-    return plantuml_text
+    """Строит ориентированный граф: от коммита к каждому его родителю."""
+    lines = ["@startuml"]
+    if not commit_data:
+        lines.append('note "Нет коммитов" as empty_repository')
+    for commit, snapshot in commit_data.items():
+        node_id = f"commit_{commit}"
+        lines.append(f'package "{commit}" as {node_id} {{')
+        for index, folder in enumerate(sorted(snapshot.folders)):
+            lines.append(f'  folder "{_plantuml_label(folder)}" as {node_id}_d{index}')
+        for index, file in enumerate(sorted(snapshot.files)):
+            lines.append(f'  file "{_plantuml_label(file)}" as {node_id}_f{index}')
+        if not snapshot.files and not snapshot.folders:
+            lines.append(f'  rectangle "Нет файлов и папок" as {node_id}_empty')
+        lines.append("}")
+    for commit, snapshot in commit_data.items():
+        for parent in snapshot.parents:
+            lines.append(f"commit_{commit} --> commit_{parent}")
+    lines.append("@enduml")
+    return "\n".join(lines) + "\n"
 
-def visualize(plantuml_text, visualizer_path, plantuml_path ="../dependencies.puml"):
-    with open(plantuml_path, 'w') as f:
-        f.write(plantuml_text)
-    subprocess.run(["java", "-jar", visualizer_path, plantuml_path])
-    Image.open("../dependencies.png").show()
+
+def visualize(plantuml_text, visualizer_path, plantuml_path="dependencies.puml"):
+    source = Path(plantuml_path).resolve()
+    source.write_text(plantuml_text, encoding="utf-8")
+    subprocess.run(["java", "-jar", visualizer_path, "-charset", "UTF-8", str(source)],
+                   check=True)
+    with Image.open(source.with_suffix(".png")) as image:
+        image.show()
+
 
 if __name__ == "__main__":
     visualizer_path, repository_url = parse()
